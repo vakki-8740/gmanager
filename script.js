@@ -16,7 +16,7 @@ Object.assign(els, Object.fromEntries([
 const state = {
   db:null,key:null,vaultExists:false,credentials: { username: '', token: '', openaiKey: '' }, accounts:[],activeAccountId:null,addingAccount:false,returnAccountId:null,accountEpoch:0,repos: [], selectedRepo: null,
   files: [], currentDir: '', selectedPaths: new Set(), busy: false,
-  activityHistory: [], editorPath: null, editorSha: null
+  activityHistory: [], editorPath: null, editorSha: null, uploadJobs:[], uploadRunning:false
 };
 
 function showNotice(element, message, type = 'info') {
@@ -90,12 +90,12 @@ function enterApp(){els.loginScreen.hidden=true;els.app.hidden=false;els.loginPa
 async function switchAccount(id){if(state.busy)return;const next=state.accounts.find(a=>a.id===id);if(!next)return;if(state.activeAccountId===id&&!state.addingAccount)return;state.accountEpoch++;state.activeAccountId=id;state.addingAccount=false;state.returnAccountId=null;state.credentials={...next};state.repos=[];state.selectedRepo=null;state.files=[];state.currentDir='';state.selectedPaths.clear();state.repoSearch='';if(els.repoSearch)els.repoSearch.value='';if(els.repoSearchUpload)els.repoSearchUpload.value='';els.filePreviewPanel.hidden=true;fillSettingsForm();renderRepoOptions('Connecting to selected account…');goPage('home');els.connectionBadge.classList.add('offline');els.connectionBadge.querySelector('span').textContent='Connecting…';await persistVaultPayload({schemaVersion:2,accounts:state.accounts,activeAccountId:state.activeAccountId});notifyAccounts();if(state.credentials.token)await refreshRepositories();else{els.connectionBadge.querySelector('span').textContent='Setup needed';goPage('settings');}}
 function addAccount(){if(state.busy||state.addingAccount)return;state.accountEpoch++;state.returnAccountId=state.activeAccountId;state.activeAccountId=null;state.addingAccount=true;state.credentials={username:'',token:'',openaiKey:'',selectedRepo:''};state.repos=[];state.selectedRepo=null;state.files=[];state.selectedPaths.clear();fillSettingsForm();setSettingsStatus('Add another GitHub account. Your existing saved accounts will stay connected.');els.connectionBadge.classList.add('offline');els.connectionBadge.querySelector('span').textContent='Adding account';goPage('settings');notifyAccounts();}
 async function cancelAddAccount(){if(state.busy)return;const back=state.returnAccountId;state.addingAccount=false;state.activeAccountId=null;state.returnAccountId=null;const account=state.accounts.find(a=>a.id===back);state.credentials={username:'',token:'',openaiKey:'',selectedRepo:''};fillSettingsForm();notifyAccounts();if(account)await switchAccount(account.id);else goPage('settings');}
-function signOut(){state.accountEpoch++;state.key=null;state.credentials={username:'',token:'',openaiKey:''};state.repos=[];state.selectedRepo=null;state.files=[];state.selectedPaths.clear();els.settingsUsername.value='';els.settingsToken.value='';els.settingsOpenai.value='';els.app.hidden=true;els.loginScreen.hidden=false;els.loginPassword.value='';els.loginConfirm.value='';els.connectionBadge.classList.add('offline');configureVaultScreen(true);els.loginPassword.focus();}
+function signOut(){if(state.uploadRunning){showNotice(els.homeNotice,'An upload is running in the background. Let it finish before signing out.','info');return;}if(state.uploadJobs.some(job=>job.status==='queued')&&!window.confirm('There are queued uploads. Signing out will cancel them. Continue?'))return;state.uploadJobs=[];notifyUploadJobs();state.accountEpoch++;state.key=null;state.credentials={username:'',token:'',openaiKey:''};state.repos=[];state.selectedRepo=null;state.files=[];state.selectedPaths.clear();els.settingsUsername.value='';els.settingsToken.value='';els.settingsOpenai.value='';els.app.hidden=true;els.loginScreen.hidden=false;els.loginPassword.value='';els.loginConfirm.value='';els.connectionBadge.classList.add('offline');configureVaultScreen(true);els.loginPassword.focus();}
 async function submitVaultForm(event){event.preventDefault();clearNotice(els.loginNotice);const pass=els.loginPassword.value;if(pass.length<10)return showNotice(els.loginNotice,'Use a passphrase with at least 10 characters.','error');els.loginButton.disabled=true;try{if(state.vaultExists){const record=await readVaultRecord();await unlockVault(pass,record);}else{if(pass!==els.loginConfirm.value)return showNotice(els.loginNotice,'Passphrases do not match.','error');await createVault(pass);}}catch(error){state.key=null;showNotice(els.loginNotice,state.vaultExists?'That passphrase is incorrect or the vault is damaged.':'Could not create the vault: '+error.message,'error');}finally{els.loginButton.disabled=false;els.loginButton.textContent=state.vaultExists?'Unlock vault':'Create encrypted vault';}}
 
 // ---- GitHub REST API ----
-async function githubRequest(path, options = {}) {
-  const token = state.credentials.token;
+async function githubRequest(path, options = {}, tokenOverride = '') {
+  const token = tokenOverride || state.credentials.token;
   if (!token) throw new Error('Save a GitHub token in Settings first.');
   let response;
   try {
@@ -236,94 +236,70 @@ async function mapConcurrent(items, limit, work, progress) {
   let next=0,done=0;
   await Promise.all(Array.from({length:Math.min(limit,items.length)},async()=>{while(next<items.length){const i=next++;items[i].sha=await work(items[i]);progress(++done,items.length);}}));
 }
-async function uploadProject(event) {
-  event.preventDefault(); clearNotice(els.uploadNotice); els.repoLink.hidden=true;
-  const repo=state.selectedRepo; const included=includedLocalFiles();
+function uploadJobSnapshot(job){return {id:job.id,projectName:job.projectName,repo:job.repo.full_name,account:job.accountUsername,mode:job.replaceMode?'Replace':'Upload',status:job.status,progress:job.progress,message:job.message,error:job.error||'',createdAt:job.createdAt};}
+function notifyUploadJobs(){window.dispatchEvent(new CustomEvent('ghpm:upload-jobs',{detail:state.uploadJobs.map(uploadJobSnapshot)}));}
+function updateUploadJob(id,patch){const job=state.uploadJobs.find(item=>item.id===id);if(!job)return;Object.assign(job,patch);notifyUploadJobs();}
+function enqueueUpload(event){
+  event.preventDefault();clearNotice(els.uploadNotice);els.repoLink.hidden=true;
+  const repo=state.selectedRepo;const included=includedLocalFiles();
   const projectName=(selectedLocalFiles[0]?.webkitRelativePath||'').split('/')[0]||els.folderName.textContent||'project';
-  if(!repo) return showNotice(els.uploadNotice,'Select a repository first.','error');
-  if(!canWrite(repo)) return showNotice(els.uploadNotice,'This token has read-only access to the selected repository.','error');
-  if(!included.length) return showNotice(els.uploadNotice,'Select a folder with at least one included file.','error');
+  if(!repo)return showNotice(els.uploadNotice,'Select a repository first.','error');
+  if(!state.credentials.token)return showNotice(els.uploadNotice,'Connect and select the GitHub account to use for this upload.','error');
+  if(!canWrite(repo))return showNotice(els.uploadNotice,'This token has read-only access to the selected repository.','error');
+  if(!included.length)return showNotice(els.uploadNotice,'Select a folder with at least one included file.','error');
   const huge=included.find(item=>item.file.size>MAX_FILE_BYTES);
-  if(huge) return showNotice(els.uploadNotice,`“${huge.path}” exceeds the 95 MB per-file limit. Exclude or reduce it first.`,'error');
-  if(included.length>MAX_TREE_ENTRIES) return showNotice(els.uploadNotice,'GitHub tree limit is 100,000 entries; exclude some files and upload in batches.','error');
-  let bootstrappedPath=null;
-  setBusy(true); els.uploadStatus.textContent='Checking repository access…'; setProgress(1,'Validating repository');
-  try {
-    const repositoryPath=apiRepoPath(repo);
-    const current=await githubRequest(repositoryPath);
-    if(current.permissions?.push===false) throw new Error('GitHub confirms that your token cannot push to this repository.');
-    let branch=getDefaultBranch(repo); const base=`${repositoryPath}/git`;
-    const replaceMode=document.querySelector('input[name="uploadMode"]:checked')?.value==='replace';
-    let ref=null;
-    try { ref=await githubRequest(`${base}/ref/heads/${encodeBranch(branch)}`); }
-    catch(error) { if(!/git repository is empty|repository is empty/i.test(error.message)) throw error; }
-
-    // GitHub does not allow creating Git blobs while a repository has no first
-    // commit. Bootstrap the default branch via the Contents API, then use Git
-    // Trees/Commits for the rest of the upload. Existing repos still get one commit.
-    let remaining=included;
-    let parentSha=null,baseTree=null,replaceDeletes=[];
-    if(!ref) {
-      const first=included[0];
-      els.uploadStatus.textContent='Starting the empty repository…';
-      setProgress(4,'Creating the first repository commit');
-      const bytes=new Uint8Array(await first.file.arrayBuffer());
-      await githubRequest(`${repositoryPath}/contents/${encodeRepoPath(first.path)}`,{
-        method:'PUT',body:jsonBody({message:`Initialize ${projectName} with ${first.path}`,content:fileBase64(bytes)})
-      });
-      bootstrappedPath=first.path;
-      const updatedRepo=await githubRequest(repositoryPath);
-      branch=updatedRepo.default_branch||branch;
-      repo.default_branch=branch;
-      ref=await githubRequest(`${base}/ref/heads/${encodeBranch(branch)}`);
-      parentSha=ref.object.sha;
-      const initialCommit=await githubRequest(`${base}/commits/${parentSha}`);
-      baseTree=initialCommit.tree.sha;
-      remaining=included.slice(1);
-    } else {
-      parentSha=ref.object.sha;
-      const parentCommit=await githubRequest(`${base}/commits/${parentSha}`);
-      baseTree=parentCommit.tree.sha;
-      if(replaceMode) {
-        const currentTree=await githubRequest(`${base}/trees/${baseTree}?recursive=1`);
-        if(currentTree.truncated)throw new Error('GitHub truncated this repository tree; replace mode cannot safely determine all files to remove.');
-        const desired=new Set(included.map(item=>item.path));
-        replaceDeletes=(currentTree.tree||[]).filter(item=>item.type==='blob'&&!desired.has(item.path)).map(item=>({path:item.path,mode:item.mode||'100644',type:'blob',sha:null}));
-        const confirm=window.confirm(`Replace all tracked contents of ${repo.full_name} with this folder? ${replaceDeletes.length} existing file(s) will be removed. This cannot be undone without another commit.`);
-        if(!confirm){showNotice(els.uploadNotice,'Replacement cancelled. No repository changes were made.','info');return;}
-      }
-    }
-
-    els.uploadStatus.textContent=`Uploading ${included.length} ${included.length===1?'file':'files'}…`;
-    if(remaining.length) {
-      await mapConcurrent(remaining,2,async item=>{
-        const bytes=new Uint8Array(await item.file.arrayBuffer());
-        const blob=await githubRequest(`${base}/blobs`,{method:'POST',body:jsonBody({content:fileBase64(bytes),encoding:'base64'})});
-        return blob.sha;
-      },(done,total)=>setProgress(8+done/total*76,`Uploading file data · ${done} of ${total}`));
-      const treeBody={base_tree:baseTree,tree:[...replaceDeletes,...remaining.map(({path,sha})=>({path,mode:'100644',type:'blob',sha}))]};
-      setProgress(88,'Creating a single commit for remaining files');
-      const tree=await githubRequest(`${base}/trees`,{method:'POST',body:jsonBody(treeBody)});
-      const commitMessage=replaceMode?`Replace ${repo.name} with ${projectName} (${included.length} files)`:`Upload ${projectName} (${remaining.length} files)`;
-      const commit=await githubRequest(`${base}/commits`,{method:'POST',body:jsonBody({message:commitMessage,tree:tree.sha,parents:[parentSha]})});
-      setProgress(96,'Updating repository branch');
-      await githubRequest(`${base}/refs/heads/${encodeBranch(branch)}`,{method:'PATCH',body:jsonBody({sha:commit.sha,force:false})});
-    }
-    setProgress(100,'Upload complete');
-    els.uploadStatus.textContent='Your project is now on GitHub.';
-    const commitInfo=bootstrappedPath
-      ? (remaining.length ? 'The empty repository was initialized first, then the remaining files were added in a follow-up commit.' : 'The empty repository was initialized with its first commit.')
-      : replaceMode ? `Repository contents replaced in one commit (${replaceDeletes.length} old files removed).` : 'All files were uploaded in one commit; existing repository files were preserved.';
-    showNotice(els.uploadNotice,`Uploaded ${included.length} ${included.length===1?'file':'files'} to ${repo.full_name}. ${commitInfo}`,'success');
-    els.repoLink.href=`${repo.html_url}/tree/${branch.split('/').map(encodeURIComponent).join('/')}`; els.repoLink.hidden=false;
-    state.files=[]; if(document.querySelector('[data-page-panel="manager"]').classList.contains('active')) await refreshContents();
-  } catch(error) {
-    els.uploadStatus.textContent='Upload could not be completed.';
-    const detail=bootstrappedPath?`GitHub created the first commit with “${bootstrappedPath}”, but the rest did not finish. Retry the upload to continue. ${error.message}`:error.message;
-    showNotice(els.uploadNotice,detail,'error');els.uploadProgress.hidden=true;
-  }
-  finally {setBusy(false);}
+  if(huge)return showNotice(els.uploadNotice,`“${huge.path}” exceeds the 95 MB per-file limit. Exclude or reduce it first.`,'error');
+  if(included.length>MAX_TREE_ENTRIES)return showNotice(els.uploadNotice,'GitHub tree limit is 100,000 entries; exclude some files and upload in batches.','error');
+  const replaceMode=document.querySelector('input[name="uploadMode"]:checked')?.value==='replace';
+  if(replaceMode&&!window.confirm(`Queue replacement for ${repo.full_name}? Tracked files not in “${projectName}” will be removed after this job checks the repository.`))return;
+  const job={id:newAccountId(),repo:{...repo,owner:{...repo.owner}},accountId:state.activeAccountId,accountUsername:state.credentials.username,token:state.credentials.token,files:included.map(item=>({file:item.file,path:item.path})),projectName,replaceMode,status:'queued',progress:0,message:'Waiting in upload queue',error:'',createdAt:Date.now()};
+  state.uploadJobs.push(job);notifyUploadJobs();showNotice(els.uploadNotice,`“${projectName}” added to the background upload queue. You can choose another project while it runs.`,'success');
+  selectedLocalFiles=[];els.folderName.textContent='Select a project folder';els.folderSummary.hidden=true;els.uploadProgress.hidden=true;updateLocalSelection();processUploadQueue();
 }
+async function runUploadJob(job){
+  const request=(path,options={})=>githubRequest(path,options,job.token);
+  const repo=job.repo;const included=job.files;const projectName=job.projectName;const replaceMode=job.replaceMode;
+  const progress=(value,message)=>updateUploadJob(job.id,{progress:Math.max(0,Math.min(100,Math.round(value))),message});
+  let bootstrappedPath=null;
+  progress(1,'Checking repository access…');
+  const repositoryPath=apiRepoPath(repo);const current=await request(repositoryPath);
+  if(current.permissions?.push===false)throw new Error('GitHub confirms that this token cannot push to this repository.');
+  let branch=repo.default_branch||'main';const base=`${repositoryPath}/git`;let ref=null;
+  try{ref=await request(`${base}/ref/heads/${encodeBranch(branch)}`);}catch(error){if(!/git repository is empty|repository is empty/i.test(error.message))throw error;}
+  let remaining=included;let parentSha=null,baseTree=null,replaceDeletes=[];
+  if(!ref){
+    const first=included[0];progress(4,'Starting the empty repository…');
+    const bytes=new Uint8Array(await first.file.arrayBuffer());
+    await request(`${repositoryPath}/contents/${encodeRepoPath(first.path)}`,{method:'PUT',body:jsonBody({message:`Initialize ${projectName} with ${first.path}`,content:fileBase64(bytes)})});
+    bootstrappedPath=first.path;const updatedRepo=await request(repositoryPath);branch=updatedRepo.default_branch||branch;repo.default_branch=branch;
+    ref=await request(`${base}/ref/heads/${encodeBranch(branch)}`);parentSha=ref.object.sha;
+    const initialCommit=await request(`${base}/commits/${parentSha}`);baseTree=initialCommit.tree.sha;remaining=included.slice(1);
+  }else{
+    parentSha=ref.object.sha;const parentCommit=await request(`${base}/commits/${parentSha}`);baseTree=parentCommit.tree.sha;
+    if(replaceMode){const currentTree=await request(`${base}/trees/${baseTree}?recursive=1`);if(currentTree.truncated)throw new Error('GitHub truncated this repository tree; replace mode cannot safely determine all files to remove.');const desired=new Set(included.map(item=>item.path));replaceDeletes=(currentTree.tree||[]).filter(item=>item.type==='blob'&&!desired.has(item.path)).map(item=>({path:item.path,mode:item.mode||'100644',type:'blob',sha:null}));}
+  }
+  progress(7,`Preparing ${included.length} files…`);
+  if(remaining.length){
+    await mapConcurrent(remaining,2,async item=>{const bytes=new Uint8Array(await item.file.arrayBuffer());const blob=await request(`${base}/blobs`,{method:'POST',body:jsonBody({content:fileBase64(bytes),encoding:'base64'})});return blob.sha;},(done,total)=>progress(8+done/total*76,`Uploading files · ${done} of ${total}`));
+    const treeBody={base_tree:baseTree,tree:[...replaceDeletes,...remaining.map(({path,sha})=>({path,mode:'100644',type:'blob',sha}))]};
+    progress(88,'Creating a single commit…');const tree=await request(`${base}/trees`,{method:'POST',body:jsonBody(treeBody)});
+    const commitMessage=replaceMode?`Replace ${repo.name} with ${projectName} (${included.length} files)`:`Upload ${projectName} (${included.length} files)`;
+    const commit=await request(`${base}/commits`,{method:'POST',body:jsonBody({message:commitMessage,tree:tree.sha,parents:[parentSha]})});
+    progress(96,'Updating repository branch…');await request(`${base}/refs/heads/${encodeBranch(branch)}`,{method:'PATCH',body:jsonBody({sha:commit.sha,force:false})});
+  }
+  progress(100,bootstrappedPath?(remaining.length?'Repository initialized; remaining files committed.':'Empty repository initialized.'):(replaceMode?`Complete · ${replaceDeletes.length} old files removed.`:'Complete · existing files preserved.'));
+  job.repoUrl=`${repo.html_url}/tree/${branch.split('/').map(encodeURIComponent).join('/')}`;
+  if(state.activeAccountId===job.accountId&&state.selectedRepo?.full_name===repo.full_name&&document.querySelector('[data-page-panel="manager"]').classList.contains('active'))refreshContents();
+}
+async function processUploadQueue(){
+  if(state.uploadRunning)return;state.uploadRunning=true;
+  try{while(true){const job=state.uploadJobs.find(item=>item.status==='queued');if(!job)break;job.status='running';job.message='Starting…';notifyUploadJobs();try{await runUploadJob(job);job.status='complete';job.progress=100;}catch(error){job.status='failed';job.error=error.message;job.message='Upload needs attention';}notifyUploadJobs();}}
+  finally{state.uploadRunning=false;notifyUploadJobs();}
+}
+function clearCompletedUploadJobs(){state.uploadJobs=state.uploadJobs.filter(job=>job.status==='queued'||job.status==='running');notifyUploadJobs();}
+function retryUploadJob(id){const job=state.uploadJobs.find(item=>item.id===id&&item.status==='failed');if(!job)return;job.status='queued';job.progress=0;job.error='';job.message='Waiting in upload queue';notifyUploadJobs();processUploadQueue();}
+window.GHPMUploads={retry:retryUploadJob,clearCompleted:clearCompletedUploadJobs};
+window.addEventListener('beforeunload',event=>{if(state.uploadRunning||state.uploadJobs.some(job=>job.status==='queued')){event.preventDefault();event.returnValue='';}});
 
 // ---- Repository browser and Git-tree mutations ----
 function repoBranchRefPath(repo=state.selectedRepo) { return `${apiRepoPath(repo)}/git/ref/heads/${encodeBranch(getDefaultBranch(repo))}`; }
@@ -582,7 +558,7 @@ els.folderInput.addEventListener('change',()=>{
   els.folderName.textContent=selectedLocalFiles.length?(path.split('/')[0]||'Selected folder'):'Select a project folder';els.folderInput.value='';
   clearNotice(els.uploadNotice);els.uploadProgress.hidden=true;els.repoLink.hidden=true;updateLocalSelection();
 });
-els.excludePatterns.addEventListener('input',updateLocalSelection);els.uploadForm.addEventListener('submit',uploadProject);document.getElementById('suggestButton').addEventListener('click',suggestExclusions);
+els.excludePatterns.addEventListener('input',updateLocalSelection);els.uploadForm.addEventListener('submit',enqueueUpload);document.getElementById('suggestButton').addEventListener('click',suggestExclusions);
 els.refreshContents.addEventListener('click',refreshContents);
 els.refreshHistory.addEventListener('click',refreshHistory);
 els.fileSearch.addEventListener('input',renderFileList);
