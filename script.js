@@ -8,7 +8,7 @@ const MAX_FILE_BYTES = 95 * 1024 * 1024;
 const MAX_TREE_ENTRIES = 100000;
 const els = Object.fromEntries([
   'app','loginScreen','loginForm','loginPassword','loginConfirm','vaultTitle','vaultDescription','vaultConfirmField','loginNotice','loginButton','logoutButton','repoSelect','refreshRepos','uploadPermission','folderInput','chooseFolder','folderName','folderSummary','fileCount','excludedCount','excludePatterns','uploadForm','uploadButton','uploadStatus','uploadProgress','progressLabel','progressPercent','progressBar','uploadNotice','repoLink','suggestButton',
-  'connectionBadge','repoSearch','settingsForm','settingsUsername','settingsToken','settingsOpenai','settingsStatus','saveSettings','testConnection','clearCredentials','managerMessage','managerNotice','fileList','emptyState','visibleCount','selectVisible','deleteSelected','selectedCount','deleteAll','breadcrumbs','refreshContents','filePreviewPanel','previewTitle','previewContent','closePreview'
+  'connectionBadge','repoSearch','activeAccountSelect','addAccountButton','settingsForm','settingsUsername','settingsToken','settingsOpenai','settingsStatus','saveSettings','testConnection','clearCredentials','managerMessage','managerNotice','fileList','emptyState','visibleCount','selectVisible','deleteSelected','selectedCount','deleteAll','breadcrumbs','refreshContents','filePreviewPanel','previewTitle','previewContent','closePreview'
 ].map(id => [id, document.getElementById(id)]));
 Object.assign(els, Object.fromEntries([
   'repoSelectUpload','repoSearchUpload','uploadPermissionMirror','homeNotice','fileSearch','createFile','refreshHistory','historySummary','historyList','historyEmpty','saveFileEdit','editorStatus','uploadModeReplace'
@@ -66,7 +66,12 @@ function b64ToBytes(value){return Uint8Array.from(atob(value),c=>c.charCodeAt(0)
 async function deriveVaultKey(passphrase,salt,iterations=KDF_ITERATIONS){const material=await crypto.subtle.importKey('raw',new TextEncoder().encode(passphrase),'PBKDF2',false,['deriveKey']);return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations,hash:'SHA-256'},material,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);}
 function newAccountId(){return crypto.randomUUID?crypto.randomUUID():bytesToB64(crypto.getRandomValues(new Uint8Array(18)));}
 function accountPublicList(){return state.accounts.map(({id,username,selectedRepo})=>({id,username,selectedRepo}));}
-function notifyAccounts(){window.dispatchEvent(new CustomEvent('ghpm:accounts',{detail:{accounts:accountPublicList(),activeAccountId:state.activeAccountId,addingAccount:state.addingAccount,busy:state.busy}}));}
+function notifyAccounts(){
+  const accounts=accountPublicList();
+  if(els.activeAccountSelect){els.activeAccountSelect.replaceChildren();if(!accounts.length){const option=document.createElement('option');option.value='';option.textContent=state.addingAccount?'Adding account…':'No saved accounts';els.activeAccountSelect.append(option);}else accounts.forEach(account=>{const option=document.createElement('option');option.value=account.id;option.textContent=account.selectedRepo?`${account.username} · ${account.selectedRepo}`:account.username;els.activeAccountSelect.append(option);});els.activeAccountSelect.value=state.activeAccountId||'';els.activeAccountSelect.disabled=!accounts.length||state.addingAccount||state.busy;}
+  if(els.addAccountButton){const symbol=document.createElement('span');symbol.setAttribute('aria-hidden','true');symbol.textContent=state.addingAccount?'×':'+';const label=document.createElement('span');label.className='account-add-label';label.textContent=state.addingAccount?'Cancel':'Add account';els.addAccountButton.replaceChildren(symbol,label);els.addAccountButton.disabled=state.busy;els.addAccountButton.title=state.addingAccount?'Cancel adding account':'Add another GitHub account';}
+  window.dispatchEvent(new CustomEvent('ghpm:accounts',{detail:{accounts,activeAccountId:state.activeAccountId,addingAccount:state.addingAccount,busy:state.busy}}));
+}
 function persistVaultPayload(payload){if(!state.key)return Promise.reject(new Error('Unlock the vault before saving settings.'));const serialized=JSON.stringify(payload);const task=vaultWriteQueue.catch(()=>{}).then(async()=>{const prior=await readVaultRecord();if(!prior)throw new Error('Encrypted vault record is missing.');const iv=crypto.getRandomValues(new Uint8Array(12));const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv},state.key,new TextEncoder().encode(serialized));await writeVaultRecord({id:VAULT_ID,version:2,iterations:prior.iterations||KDF_ITERATIONS,salt:prior.salt,iv:bytesToB64(iv),ciphertext:bytesToB64(new Uint8Array(cipher))});});vaultWriteQueue=task;return task;}
 async function saveEncryptedSettings(settings){
   if(!state.key)throw new Error('Unlock the vault before saving settings.');
@@ -581,4 +586,7 @@ document.querySelectorAll('[data-install-app]').forEach(button=>button.addEventL
   showNotice(notice,instructions,'info');
 }));
 window.GHPMAccounts={snapshot:()=>({accounts:accountPublicList(),activeAccountId:state.activeAccountId,addingAccount:state.addingAccount,busy:state.busy}),switchAccount,addAccount,cancelAddAccount};
+els.activeAccountSelect.addEventListener('change',()=>switchAccount(els.activeAccountSelect.value));
+els.addAccountButton.addEventListener('click',()=>state.addingAccount?cancelAddAccount():addAccount());
+notifyAccounts();
 initializeVault();
