@@ -1,13 +1,16 @@
 'use strict';
+import { unzipSync } from 'fflate';
 
 // Static-hosted app: encrypted vault credentials are unlocked locally in this browser.
 // GitHub/OpenAI requests go directly from this browser.
 const API_ROOT = 'https://api.github.com';
 const DB_NAME='github-manager-vault';const DB_STORE='encrypted-settings';const VAULT_ID='main';const KDF_ITERATIONS=310000;let vaultWriteQueue=Promise.resolve();
 const MAX_FILE_BYTES = 95 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES = 150 * 1024 * 1024;
+const MAX_ZIP_UNPACKED_BYTES = 300 * 1024 * 1024;
 const MAX_TREE_ENTRIES = 100000;
 const els = Object.fromEntries([
-  'app','loginScreen','loginForm','loginPassword','loginConfirm','vaultTitle','vaultDescription','vaultConfirmField','loginNotice','loginButton','logoutButton','repoSelect','refreshRepos','uploadPermission','folderInput','chooseFolder','folderName','folderSummary','fileCount','excludedCount','excludePatterns','uploadForm','uploadButton','uploadStatus','uploadProgress','progressLabel','progressPercent','progressBar','uploadNotice','repoLink','suggestButton',
+  'app','loginScreen','loginForm','loginPassword','loginConfirm','vaultTitle','vaultDescription','vaultConfirmField','loginNotice','loginButton','logoutButton','repoSelect','refreshRepos','uploadPermission','folderInput','chooseFolder','zipInput','chooseZip','zipStatus','folderName','folderSummary','fileCount','excludedCount','excludePatterns','uploadForm','uploadButton','uploadStatus','uploadProgress','progressLabel','progressPercent','progressBar','uploadNotice','repoLink','suggestButton',
   'connectionBadge','repoSearch','activeAccountSelect','addAccountButton','settingsForm','settingsUsername','settingsToken','settingsOpenai','settingsStatus','saveSettings','testConnection','clearCredentials','managerMessage','managerNotice','fileList','emptyState','visibleCount','selectVisible','deleteSelected','selectedCount','deleteAll','breadcrumbs','refreshContents','filePreviewPanel','previewTitle','previewContent','closePreview'
 ].map(id => [id, document.getElementById(id)]));
 Object.assign(els, Object.fromEntries([
@@ -219,21 +222,67 @@ function updateSelectedRepoUI() {
 
 // ---- Repository upload (single tree + commit, preserving other paths) ----
 let selectedLocalFiles = [];
+let selectedProjectEntries = null;
+let selectedProjectName = '';
 function parsePatterns() { return els.excludePatterns.value.split(/\r?\n/).map(x => x.trim().replace(/^\/+|\/+$/g,'')).filter(Boolean); }
 function globRegex(pattern) { return new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g,'\\$&').replace(/\*/g,'.*').replace(/\?/g,'.')}$`,'i'); }
 function isExcluded(path, patterns) { return patterns.some(pattern => { const re=globRegex(pattern); return re.test(path)||path.split('/').some(part=>re.test(part)); }); }
+function selectedSourceCount(){return selectedProjectEntries?selectedProjectEntries.length:selectedLocalFiles.length;}
+function selectedPathsForSuggestions(){if(selectedProjectEntries)return selectedProjectEntries.map(item=>item.path);return selectedLocalFiles.map(file=>{const raw=file.webkitRelativePath||file.name;const parts=raw.split('/');return parts.length>1?parts.slice(1).join('/'):raw;});}
 function includedLocalFiles() {
   const patterns=parsePatterns();
-  return selectedLocalFiles.map(file=>{const raw=file.webkitRelativePath||file.name;const parts=raw.split('/');return {file,path:parts.length>1?parts.slice(1).join('/'):raw};}).filter(x=>x.path&&!isExcluded(x.path,patterns));
+  const entries=selectedProjectEntries||selectedLocalFiles.map(file=>{const raw=file.webkitRelativePath||file.name;const parts=raw.split('/');return {file,path:parts.length>1?parts.slice(1).join('/'):raw};});
+  return entries.filter(x=>x.path&&!isExcluded(x.path,patterns));
 }
 function updateLocalSelection() {
-  const included=includedLocalFiles(); const excluded=selectedLocalFiles.length-included.length;
+  const included=includedLocalFiles();const total=selectedSourceCount();const excluded=total-included.length;
   els.fileCount.textContent=`${included.length} ${included.length===1?'file':'files'} included`;
   els.excludedCount.textContent=` · ${excluded} excluded`;
-  els.folderSummary.hidden=!selectedLocalFiles.length;
-  if(selectedLocalFiles.length&&included.length===0) els.uploadStatus.textContent='All selected files are excluded. Update the exclusion list to continue.';
-  else if(selectedLocalFiles.length) els.uploadStatus.textContent='Folder selected. Check the destination and exclusions, then upload.';
+  els.folderSummary.hidden=!total;
+  if(total&&included.length===0) els.uploadStatus.textContent='All selected files are excluded. Update the exclusion list to continue.';
+  else if(total) els.uploadStatus.textContent='Project selected. Check the destination and exclusions, then add it to the upload queue.';
   updateSelectedRepoUI();
+}
+function inspectZipArchive(bytes){
+  const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);const min=Math.max(0,bytes.length-65557);let end=-1;
+  for(let i=bytes.length-22;i>=min;i--){if(view.getUint32(i,true)===0x06054b50&&i+22+view.getUint16(i+20,true)===bytes.length){end=i;break;}}
+  if(end<0)throw new Error('This does not look like a valid ZIP archive.');
+  if(view.getUint16(end+4,true)!==0||view.getUint16(end+6,true)!==0)throw new Error('Multi-disk ZIP archives are not supported.');
+  const count=view.getUint16(end+10,true),directorySize=view.getUint32(end+12,true),directoryOffset=view.getUint32(end+16,true);
+  if(count===0xffff||directoryOffset===0xffffffff||directorySize===0xffffffff)throw new Error('ZIP64 archives are not supported yet. Create a standard ZIP file instead.');
+  if(count>MAX_TREE_ENTRIES)throw new Error(`This ZIP has more than ${MAX_TREE_ENTRIES.toLocaleString()} entries.`);
+  if(directoryOffset+directorySize>bytes.length)throw new Error('The ZIP directory is damaged or incomplete.');
+  const decoder=new TextDecoder('utf-8');const entries=[];let pos=directoryOffset,total=0;
+  for(let n=0;n<count;n++){
+    if(pos+46>bytes.length||view.getUint32(pos,true)!==0x02014b50)throw new Error('The ZIP file list is damaged.');
+    const flags=view.getUint16(pos+8,true),method=view.getUint16(pos+10,true),compressed=view.getUint32(pos+20,true),size=view.getUint32(pos+24,true),nameLength=view.getUint16(pos+28,true),extraLength=view.getUint16(pos+30,true),commentLength=view.getUint16(pos+32,true),disk=view.getUint16(pos+34,true);
+    if(disk!==0)throw new Error('Multi-disk ZIP archives are not supported.');
+    if(flags&1)throw new Error('This ZIP is password-protected. Please choose an unencrypted ZIP file.');
+    if(method!==0&&method!==8)throw new Error('This ZIP uses an unsupported compression method. Re-create it with standard ZIP/Deflate compression.');
+    if(size===0xffffffff||compressed===0xffffffff)throw new Error('ZIP64 archives are not supported yet. Create a standard ZIP file instead.');
+    const nameStart=pos+46,nameEnd=nameStart+nameLength;if(nameEnd+extraLength+commentLength>bytes.length)throw new Error('The ZIP directory is damaged.');
+    let name=decoder.decode(bytes.subarray(nameStart,nameEnd)).replace(/\\/g,'/').replace(/^\.\//,'');
+    if(name.startsWith('/')||/^[A-Za-z]:/.test(name)||name.split('/').some(part=>part==='..'))throw new Error(`Unsafe path in ZIP: ${name}`);
+    if(name.endsWith('/')){pos=nameEnd+extraLength+commentLength;continue;}
+    if(size>MAX_FILE_BYTES)throw new Error(`“${name}” is larger than the 95 MB per-file limit.`);
+    total+=size;if(total>MAX_ZIP_UNPACKED_BYTES)throw new Error('The uncompressed ZIP is larger than the 300 MB browser limit. Please split the project into smaller archives.');
+    entries.push({name,size});pos=nameEnd+extraLength+commentLength;
+  }
+  if(!entries.length)throw new Error('No files were found in this ZIP archive.');
+  const roots=entries.map(item=>item.name.split('/')[0]);const shared=roots[0]&&roots.every(root=>root===roots[0])&&entries.every(item=>item.name.includes('/'))?roots[0]:'';
+  const files=entries.map(item=>({name:item.name,path:shared?item.name.slice(shared.length+1):item.name,size:item.size})).filter(item=>item.path);
+  return {entries:files,projectName:shared||'project'};
+}
+async function loadZipProject(archive){
+  selectedProjectEntries=null;selectedLocalFiles=[];selectedProjectName='';els.zipStatus.hidden=false;els.zipStatus.className='zip-status';els.zipStatus.textContent='Checking ZIP archive…';
+  if(archive.size>MAX_ARCHIVE_BYTES)throw new Error('ZIP file is larger than the 150 MB compressed archive limit.');
+  const data=new Uint8Array(await archive.arrayBuffer());const metadata=inspectZipArchive(data);
+  els.zipStatus.textContent=`Extracting ${metadata.entries.length} files…`;
+  const extracted=unzipSync(data);const decodeName=name=>name.replace(/\\/g,'/').replace(/^\.\//,'');
+  const byName=new Map(Object.entries(extracted).map(([name,content])=>[decodeName(name),content]));
+  const entries=metadata.entries.map(item=>{const content=byName.get(item.name);if(!content)throw new Error(`Could not extract “${item.name}”.`);if(content.byteLength!==item.size)throw new Error(`The ZIP entry “${item.name}” is incomplete or damaged.`);return {file:new File([content],item.path.split('/').pop(),{lastModified:archive.lastModified}),path:item.path};});
+  selectedProjectEntries=entries;selectedProjectName=archive.name.replace(/\.zip$/i,'')||metadata.projectName;els.folderName.textContent=archive.name;els.folderHelp.textContent='ZIP archive ready. Its folder structure will be preserved.';els.zipStatus.textContent=`Ready · ${entries.length} files · ${formatSize(data.length)} ZIP`;
+  updateLocalSelection();
 }
 function fileBase64(bytes) { let s=''; for(let i=0;i<bytes.length;i+=0x8000)s+=String.fromCharCode(...bytes.subarray(i,i+0x8000)); return btoa(s); }
 function encodeRepoPath(path) { return path.split('/').map(encodeURIComponent).join('/'); }
@@ -247,7 +296,7 @@ function updateUploadJob(id,patch){const job=state.uploadJobs.find(item=>item.id
 function enqueueUpload(event){
   event.preventDefault();clearNotice(els.uploadNotice);els.repoLink.hidden=true;
   const repo=state.selectedRepo;const included=includedLocalFiles();
-  const projectName=(selectedLocalFiles[0]?.webkitRelativePath||'').split('/')[0]||els.folderName.textContent||'project';
+  const projectName=selectedProjectName||(selectedLocalFiles[0]?.webkitRelativePath||'').split('/')[0]||els.folderName.textContent||'project';
   if(!repo)return showNotice(els.uploadNotice,'Select a repository first.','error');
   if(!state.credentials.token)return showNotice(els.uploadNotice,'Connect and select the GitHub account to use for this upload.','error');
   if(!canWrite(repo))return showNotice(els.uploadNotice,'This token has read-only access to the selected repository.','error');
@@ -259,7 +308,7 @@ function enqueueUpload(event){
   if(replaceMode&&!window.confirm(`Queue replacement for ${repo.full_name}? Tracked files not in “${projectName}” will be removed after this job checks the repository.`))return;
   const job={id:newAccountId(),repo:{...repo,owner:{...repo.owner}},accountId:state.activeAccountId,accountUsername:state.credentials.username,token:state.credentials.token,files:included.map(item=>({file:item.file,path:item.path})),projectName,replaceMode,status:'queued',progress:0,message:'Waiting in upload queue',error:'',createdAt:Date.now()};
   state.uploadJobs.push(job);notifyUploadJobs();showNotice(els.uploadNotice,`“${projectName}” added to the background upload queue. You can choose another project while it runs.`,'success');
-  selectedLocalFiles=[];els.folderName.textContent='Select a project folder';els.folderSummary.hidden=true;els.uploadProgress.hidden=true;updateLocalSelection();processUploadQueue();
+  selectedLocalFiles=[];selectedProjectEntries=null;selectedProjectName='';els.folderName.textContent='Select a project folder';els.folderHelp.textContent='Click to choose a folder from your device, or choose a ZIP archive below.';els.folderSummary.hidden=true;els.zipStatus.hidden=true;els.uploadProgress.hidden=true;updateLocalSelection();processUploadQueue();
 }
 async function runUploadJob(job){
   const request=(path,options={})=>githubRequest(path,options,job.token);
@@ -520,9 +569,9 @@ async function clearCredentials() {
 
 async function suggestExclusions() {
   if(!state.credentials.openaiKey)return showNotice(els.uploadNotice,'Add an OpenAI API key in Settings to get exclusion suggestions. Upload works without it.','error');
-  if(!selectedLocalFiles.length)return showNotice(els.uploadNotice,'Select a project folder first so suggestions are based on its file list.','error');
+  if(!selectedSourceCount())return showNotice(els.uploadNotice,'Select a project folder or ZIP archive first so suggestions are based on its file list.','error');
   els.suggestButton.disabled=true;const old=els.suggestButton.textContent;els.suggestButton.textContent='Reviewing…';
-  const paths=selectedLocalFiles.map(file=>{const raw=file.webkitRelativePath||file.name;const parts=raw.split('/');return parts.length>1?parts.slice(1).join('/'):raw;}).slice(0,1500);
+  const paths=selectedPathsForSuggestions().slice(0,1500);
   try{
     const response=await fetch('https://api.openai.com/v1/responses',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${state.credentials.openaiKey}`},body:JSON.stringify({model:'gpt-4.1-mini',instructions:'You are a file housekeeping helper, not a chatbot. Suggest only clearly unnecessary generated/dependency/cache/secret paths that exist in this list. Return only newline-separated exact path or basename patterns, no bullets or explanations. Never suggest excluding source files, configs, or assets required to run/build. If none, return NONE.',input:paths.join('\n')})});
     const data=await response.json().catch(()=>({}));if(!response.ok)throw new Error(data.error?.message||`OpenAI returned HTTP ${response.status}.`);
@@ -558,10 +607,17 @@ document.querySelectorAll('[data-go]').forEach(button=>button.addEventListener('
   if(state.selectedRepo&&state.key)saveEncryptedSettings(state.credentials).catch(()=>{});
 }));
 els.chooseFolder.addEventListener('click',()=>els.folderInput.click());
+els.chooseZip.addEventListener('click',()=>els.zipInput.click());
 els.folderInput.addEventListener('change',()=>{
-  selectedLocalFiles=Array.from(els.folderInput.files||[]);const path=selectedLocalFiles[0]?.webkitRelativePath||'';
-  els.folderName.textContent=selectedLocalFiles.length?(path.split('/')[0]||'Selected folder'):'Select a project folder';els.folderInput.value='';
+  selectedLocalFiles=Array.from(els.folderInput.files||[]);selectedProjectEntries=null;const path=selectedLocalFiles[0]?.webkitRelativePath||'';selectedProjectName=selectedLocalFiles.length?(path.split('/')[0]||'project'):'';
+  els.folderName.textContent=selectedLocalFiles.length?(selectedProjectName||'Selected folder'):'Select a project folder';els.folderHelp.textContent='Folder structure is preserved. You can also choose a ZIP archive below.';els.folderInput.value='';els.zipStatus.hidden=true;
   clearNotice(els.uploadNotice);els.uploadProgress.hidden=true;els.repoLink.hidden=true;updateLocalSelection();
+});
+els.zipInput.addEventListener('change',async()=>{
+  const archive=els.zipInput.files?.[0];els.zipInput.value='';if(!archive)return;
+  clearNotice(els.uploadNotice);els.uploadProgress.hidden=true;els.repoLink.hidden=true;
+  try{await loadZipProject(archive);}
+  catch(error){selectedProjectEntries=null;selectedLocalFiles=[];selectedProjectName='';els.folderSummary.hidden=true;els.zipStatus.hidden=false;els.zipStatus.className='zip-status error';els.zipStatus.textContent=error.message;updateLocalSelection();showNotice(els.uploadNotice,error.message,'error');}
 });
 els.excludePatterns.addEventListener('input',updateLocalSelection);els.uploadForm.addEventListener('submit',enqueueUpload);document.getElementById('suggestButton').addEventListener('click',suggestExclusions);
 els.refreshContents.addEventListener('click',refreshContents);
